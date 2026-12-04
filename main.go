@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"os"
 	"time"
+
+	"github.com/nats-io/nats.go"
 )
 
 func getenv(k, d string) string {
@@ -44,10 +46,28 @@ func main() {
 	}
 
 	// Rule engine: declarative rules that trigger Hermes sessions on ingest.
+	// Prefer NATS queue (serialized, retryable) when NATS_URL is set; fall back
+	// to direct HTTP webhook otherwise.
+	var natsConn *nats.Conn
+	if natsURL := getenv("NATS_URL", ""); natsURL != "" {
+		nc, err := nats.Connect(natsURL,
+			nats.Name("email-sync"),
+			nats.MaxReconnects(-1),
+			nats.ReconnectWait(2*time.Second),
+		)
+		if err != nil {
+			log.Printf("WARN: nats connect failed, falling back to HTTP webhook: %v", err)
+		} else {
+			natsConn = nc
+			log.Printf("nats: connected to %s", natsURL)
+		}
+	}
 	engine := NewRuleEngine(
 		getenv("HERMES_WEBHOOK_URL", ""),
 		os.Getenv("HERMES_WEBHOOK_TOKEN"),
 		getenv("AUTH_TRUSTED_RESOLVER", defaultAuthResolver),
+		natsConn,
+		getenv("NATS_SUBJECT", "hermes.jobs.email-triage"),
 	)
 	if err := engine.LoadRules(getenv("RULES_PATH", "/config/rules.yaml")); err != nil {
 		log.Printf("WARN: rules not loaded: %v", err)

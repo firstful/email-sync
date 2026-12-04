@@ -14,6 +14,7 @@ import (
 	"text/template"
 	"time"
 
+	"github.com/nats-io/nats.go"
 	"gopkg.in/yaml.v3"
 )
 
@@ -45,10 +46,12 @@ type RulesConfig struct {
 type RuleEngine struct {
 	mu           sync.RWMutex
 	rules        []compiledRule
-	webhook      string // Hermes API server trigger URL
+	webhook      string // Hermes API server trigger URL (fallback when NATS unavailable)
 	token        string // webhook auth token
 	client       *http.Client
-	authResolver string // authserv-id trusted for DMARC results (AUTH_TRUSTED_RESOLVER)
+	authResolver string     // authserv-id trusted for DMARC results (AUTH_TRUSTED_RESOLVER)
+	natsConn     *nats.Conn // optional NATS connection; when set, publish to NATS instead of HTTP
+	natsSubject  string     // subject to publish to (default: hermes.jobs.email-triage)
 }
 
 // defaultAuthResolver is the authserv-id our receiving MX stamps into the
@@ -63,15 +66,20 @@ type compiledRule struct {
 	promptTpl *template.Template
 }
 
-func NewRuleEngine(webhook, token, authResolver string) *RuleEngine {
+func NewRuleEngine(webhook, token, authResolver string, natsConn *nats.Conn, natsSubject string) *RuleEngine {
 	if authResolver == "" {
 		authResolver = defaultAuthResolver
+	}
+	if natsSubject == "" {
+		natsSubject = "hermes.jobs.email-triage"
 	}
 	return &RuleEngine{
 		webhook:      webhook,
 		token:        token,
 		client:       &http.Client{Timeout: 10 * time.Second},
 		authResolver: authResolver,
+		natsConn:     natsConn,
+		natsSubject:  natsSubject,
 	}
 }
 
@@ -187,25 +195,52 @@ func (e *RuleEngine) fire(cr compiledRule, m *Message) {
 		Input: fmt.Sprintf("[inbound email #%d from %s to %s subject %q] %s", m.UID, data.From, data.To, data.Subject, buf.String()),
 	}
 	body, _ := json.Marshal(payload)
-	url := strings.TrimRight(e.webhook, "/") + "/v1/runs"
-	if p := cr.rule.Action.Profile; p != "" && p != "default" {
-		url = strings.TrimRight(e.webhook, "/") + "/p/" + p + "/v1/runs"
-	}
-	req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(body))
-	if err != nil {
+	if e.natsConn != nil {
+		// Publish to NATS queue for serialized, retryable delivery.
+		job := map[string]any{
+			"source":          "email-sync",
+			"idempotency_key": fmt.Sprintf("email-%d", m.UID),
+			"profile":         cr.rule.Action.Profile,
+			"input":           payload.Input,
+		}
+		if job["profile"] == "" || job["profile"] == "default" {
+			job["profile"] = "rivet"
+		}
+		jobBody, _ := json.Marshal(job)
+		if err := e.natsConn.Publish(e.natsSubject, jobBody); err != nil {
+			log.Printf("rule %q: nats publish: %v", cr.rule.Name, err)
+			return
+		}
+		log.Printf("rule %q: session queued via NATS for email #%d", cr.rule.Name, m.UID)
 		return
 	}
-	req.Header.Set("Content-Type", "application/json")
-	if e.token != "" {
-		req.Header.Set("Authorization", "Bearer "+e.token)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	resp, err := e.client.Do(req.WithContext(ctx))
-	if err != nil {
-		log.Printf("rule %q: webhook: %v", cr.rule.Name, err)
+	// Fallback: direct HTTP webhook.
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			time.Sleep(time.Duration(attempt) * 5 * time.Second)
+		}
+		url := strings.TrimRight(e.webhook, "/") + "/v1/runs"
+		if p := cr.rule.Action.Profile; p != "" && p != "default" {
+			url = strings.TrimRight(e.webhook, "/") + "/p/" + p + "/v1/runs"
+		}
+		req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(body))
+		if err != nil {
+			return
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if e.token != "" {
+			req.Header.Set("Authorization", "Bearer "+e.token)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		resp, err := e.client.Do(req.WithContext(ctx))
+		cancel()
+		if err != nil {
+			log.Printf("rule %q: webhook attempt %d: %v", cr.rule.Name, attempt+1, err)
+			continue
+		}
+		resp.Body.Close()
+		log.Printf("rule %q: session triggered for email #%d (webhook %d)", cr.rule.Name, m.UID, resp.StatusCode)
 		return
 	}
-	resp.Body.Close()
-	log.Printf("rule %q: session triggered for email #%d (webhook %d)", cr.rule.Name, m.UID, resp.StatusCode)
+	log.Printf("rule %q: webhook failed after 3 attempts for email #%d", cr.rule.Name, m.UID)
 }
